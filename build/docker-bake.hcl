@@ -1,8 +1,12 @@
 # docker-bake.hcl
 
-variable "GIT_COMMIT" {
+variable "BUILD_COMMITS" {
   default = ""
-} 
+}
+
+variable "BUILD_DATE" {
+  default = ""
+}
 
 variable "REGISTRY" {
   default = "ghcr.io/euro-office"
@@ -20,6 +24,12 @@ variable "BUILD_NUMBER" {
   default = "0"
 }
 
+
+# Core's prebuilt WebAssembly modules, see fetch-core-wasm.sh; empty to build
+# core-wasm
+variable "CORE_WASM_PACKAGE" {
+  default = ""
+}
 
 variable "BUILD_ROOT" {
   default = "/package"
@@ -77,6 +87,8 @@ target "_common" {
   args = {
     PRODUCT_VERSION     = "${PRODUCT_VERSION}"
     BUILD_NUMBER        = "${BUILD_NUMBER}"
+    BUILD_COMMITS       = "${BUILD_COMMITS}"
+    BUILD_DATE          = "${BUILD_DATE}"
     BUILD_ROOT          = "${BUILD_ROOT}"
     NUGET_CACHE         = "${NUGET_CACHE}"
     CACHE_BUST          = "${CACHE_BUST}"
@@ -91,6 +103,14 @@ target "_common" {
 # DEPENDENCY TARGETS
 # ──────────────────────────────────────────────
 
+target "brand-icons" {
+  ## dummy image that contains no brand,
+  ## so default brand is applied implicitly.
+  ## needs workdir as scratch is otherwise 
+  ## non-existent
+  dockerfile-inline = "FROM scratch\nWORKDIR /keep"
+}
+
 target "core-wasm" {
   inherits   = ["_common"]
   context    = ".."
@@ -98,6 +118,15 @@ target "core-wasm" {
   tags       = ["${REGISTRY}/core-wasm:${TAG}"]
   cache-from = ["type=local,src=./.docker-cache/${REGISTRY}/core-wasm"]
   cache-to   = ["type=local,dest=./.docker-cache/${REGISTRY}/core-wasm,mode=max"]
+}
+
+# core-wasm from the package: the same files at the same place
+target "core-wasm-prebuilt" {
+  inherits          = ["_common"]
+  dockerfile-inline = "FROM scratch\nCOPY --from=core-wasm-package / ${BUILD_ROOT}/\n"
+  contexts = {
+    core-wasm-package = CORE_WASM_PACKAGE
+  }
 }
 
 target "desktop-js" {
@@ -118,7 +147,7 @@ target "sdkjs-desktop" {
   cache-from = ["type=local,src=./.docker-cache/${REGISTRY}/sdkjs-desktop"]
   cache-to   = ["type=local,dest=./.docker-cache/${REGISTRY}/sdkjs-desktop,mode=max"]
   contexts = {
-    core-wasm    = "target:core-wasm"
+    core-wasm    = CORE_WASM_PACKAGE != "" ? "target:core-wasm-prebuilt" : "target:core-wasm"
   }
 }
 
@@ -147,10 +176,11 @@ target "desktop-common" {
     desktop-js      = "target:desktop-js"       #   even in stages before desktop-common
     sdkjs-desktop   = "target:sdkjs-desktop"
     web-apps        = "target:web-apps"
+    brand-icons   = "target:brand-icons"
   }
 
   # Export the filesystem directly to a local directory instead of an image
   output = ["type=oci,dest=./deploy/common,tar=false"]
 
-  cache-from = ["type=local,src=/tmp/${REGISTRY}/desktop-common"]  # reuses builder cache
+  cache-from = ["type=local,src=./.docker-cache/${REGISTRY}/desktop-common"]  # reuses builder cache
 }

@@ -51,6 +51,22 @@
     Also build the MSI with Advanced Installer. Off by default to match the
     workflow, where the MSI step is currently commented out. Requires a license.
 
+.PARAMETER UpdateFeedUrl
+    Appcast URL for in-app updates (WinSparkle). Needs -UpdatePublicKey, the
+    base64 EdDSA key the updates are signed with. Empty: no updater.
+
+.PARAMETER UpdateVersion
+    The version the updater compares with the feed's (the workflow's
+    update_version, e.g. 9.3.8rc.1). Default: the product version.
+
+.PARAMETER SigningBundle
+    Also write a tar at this path holding everything sign-package.ps1 needs
+    to sign and package the build on a separate signing server: the install
+    tree, the desktop-apps packaging scripts + Inno project, the VC++ redist
+    and a manifest (signing-bundle.json) with version/arch/target/names.
+    Written before the (unsigned) packaging steps, so it works together with
+    -SkipPackaging.
+
 .EXAMPLE
     # Common content already at .\common, all tools installed:
     .\build-windows.ps1
@@ -76,7 +92,8 @@ param(
     [string]$Target         = 'standalone',
     [string]$CompanyName    = 'Euro-Office',
     [string]$ProductName    = 'DesktopEditors',
-    [string]$WinSdkVersion  = '10.0.19041.0',
+    [string]$WinSdkVersion  = '10.0.22621.0',   # CEF 156 needs >= 10.0.20348 (NTDDI_WIN10_FE)
+    [string]$VcToolsVersion = '',   # e.g. 14.44 = VS 2022 toolset; empty = newest installed
 
     # Tool locations / install knobs.
     [string]$VcpkgRoot      = $env:VCPKG_ROOT,
@@ -87,7 +104,12 @@ param(
 
     [switch]$InstallDeps,
     [switch]$BuildMsi,
-    [switch]$SkipPackaging
+    [switch]$SkipPackaging,
+    [switch]$Ccache,                # build core through ccache when there is no core package
+    [string]$SigningBundle  = '',
+    [string]$UpdateFeedUrl  = '',
+    [string]$UpdatePublicKey = '',
+    [string]$UpdateVersion  = ''
 )
 
 Set-StrictMode -Version Latest
@@ -112,121 +134,18 @@ if (-not $RepoRoot) {
 if (-not $CommonDir) { $CommonDir = Join-Path $RepoRoot 'common' }
 $VersionFull = "$ProductVersion.0"            # make.ps1 wants a 4-part System.Version
 $InstallDir  = Join-Path $RepoRoot 'desktopeditors'
+$BuildDir    = Join-Path $RepoRoot '.build'
 $PackageDir  = Join-Path $RepoRoot 'desktop-apps\package'
 
+# Mirror the Dockerfile's ENV block. Process-scoped, so cmake/ninja and the
+# packaging scripts all inherit them.
+$env:PRODUCT_VERSION      = $ProductVersion
+$env:BUILD_NUMBER         = $BuildNumber
+$env:ABOUT_PAGE_APP_NAME  = "$ProductName"
+
 # ───────────────────────────── helpers ──────────────────────────────────────
-# When this runs inside GitHub Actions, emit ::group::/::endgroup:: so each
-# phase is a collapsible, individually-timed section in the Actions log -
-# recovering the per-step UI you'd otherwise lose by calling one script.
-# Locally it prints a plain banner instead.
-$script:InActions = ($env:GITHUB_ACTIONS -eq 'true')
-$script:GroupOpen = $false
+. (Join-Path $PSScriptRoot 'packaging-helpers.ps1')
 
-function Write-Step([string]$Msg) {
-    if ($script:InActions) {
-        if ($script:GroupOpen) { Write-Host '::endgroup::' }
-        Write-Host "::group::$Msg"
-        $script:GroupOpen = $true
-    } else {
-        Write-Host ''
-        Write-Host ('=' * 78) -ForegroundColor Cyan
-        Write-Host "  $Msg" -ForegroundColor Cyan
-        Write-Host ('=' * 78) -ForegroundColor Cyan
-    }
-}
-
-function Close-StepGroup {
-    if ($script:InActions -and $script:GroupOpen) {
-        Write-Host '::endgroup::'
-        $script:GroupOpen = $false
-    }
-}
-
-function Assert-LastExit([string]$What) {
-    if ($LASTEXITCODE -ne 0) { throw "$What failed (exit $LASTEXITCODE)." }
-}
-
-function Get-VsInstallPath {
-    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found - is Visual Studio 2022 installed?" }
-    $p = & $vswhere -latest -products * `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-            -property installationPath
-    if (-not $p) { throw "No Visual Studio install with the C++ x64 toolset was found." }
-    return $p
-}
-
-# Locate the Inno Setup program directory (the folder with iscc.exe and its
-# Languages\ subfolder). Prefer a real install (it carries the compiler support
-# files) over a Chocolatey shim, then any iscc.exe on PATH, then -InnoRoot.
-# Returns $null if none found. Used by both the dependency install (to stage
-# language files) and the packaging step (to set INNOPATH).
-function Get-InnoRoot([string]$Fallback) {
-    $isccItem = Get-ChildItem 'C:\Program Files (x86)\Inno Setup*','C:\Program Files\Inno Setup*' `
-                    -Recurse -Filter iscc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($isccItem) { return Split-Path $isccItem.FullName }
-    $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-    if ($iscc) { return Split-Path $iscc.Source }
-    if ($Fallback -and (Test-Path (Join-Path $Fallback 'iscc.exe'))) { return $Fallback }
-    return $null
-}
-
-# Stage jrsoftware's "unofficial" Inno translations (Greek, etc.) that
-# common.iss references but that ship in NO stock Inno install - they live in a
-# separate translations collection. This is a PACKAGING INPUT (like the
-# vc_redist pre-stage), not a heavy tool install, so it must run on every
-# packaging build regardless of -InstallDeps - which is why it's called from the
-# packaging step, not gated behind -InstallDeps (CI doesn't pass that). It's
-# idempotent (skips files already present). It writes into the Inno install's
-# Languages dir, so it needs write access there: fine on CI (admin); a plain
-# local packaging run may need elevation.
-function Sync-InnoLanguages([string]$LanguagesDir) {
-    if (-not (Test-Path $LanguagesDir)) {
-        Write-Warning "Inno Languages dir not found ($LanguagesDir) - skipping unofficial language staging."
-        return
-    }
-    # Pin $issTag to the tag matching your Inno version to avoid message-version
-    # mismatches (e.g. 'is-6_7_1'); 'main' = latest.
-    $issTag  = 'is-6_7_1'
-    $apiUrl  = "https://api.github.com/repos/jrsoftware/issrc/contents/Files/Languages/Unofficial?ref=$issTag"
-    $headers = @{ 'User-Agent' = 'eo-build' }
-    # Authenticate the API call when a token is available (CI) so the single
-    # contents listing doesn't trip the 60/hr anonymous limit on shared runner IPs.
-    if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
-    $unofficial = Invoke-RestMethod -Uri $apiUrl -Headers $headers
-    foreach ($f in ($unofficial | Where-Object { $_.name -match '\.islu?$' })) {
-        $langDest = Join-Path $LanguagesDir $f.name
-        if (-not (Test-Path $langDest)) {
-            Invoke-WebRequest -Uri $f.download_url -OutFile $langDest
-            Write-Host "Staged unofficial language: $($f.name)"
-        }
-    }
-}
-
-# Run vcvars in a child cmd and import the resulting environment into THIS
-# PowerShell process. vcvars only prepends MSVC/SDK dirs, so it preserves the
-# deterministic PATH ordering we set up below (native tools > Cygwin > rest).
-function Import-VcVars([string]$Arch, [string]$SdkVersion) {
-    $batName = switch ($Arch) {
-        'x86'   { 'vcvars32.bat' }
-        'arm64' { 'vcvarsarm64.bat' }   # native arm64 host (windows-11-arm)
-        default { 'vcvars64.bat' }
-    }
-    $vcvars  = Join-Path (Get-VsInstallPath) "VC\Auxiliary\Build\$batName"
-    if (-not (Test-Path $vcvars)) { throw "vcvars not found at $vcvars" }
-
-    $capture = & cmd /c "`"$vcvars`" $SdkVersion >NUL 2>&1 && set"
-    foreach ($line in $capture) {
-        $i = $line.IndexOf('=')
-        if ($i -gt 0) {
-            $name  = $line.Substring(0, $i)
-            $value = $line.Substring($i + 1)
-            [Environment]::SetEnvironmentVariable($name, $value, 'Process')
-        }
-    }
-    if (-not $env:VCINSTALLDIR) { throw "vcvars import failed (VCINSTALLDIR empty)." }
-    Write-Host "Imported MSVC environment from $batName ($SdkVersion)."
-}
 
 # ───────────────────────── 0. sanity checks ─────────────────────────────────
 Write-Step "0. Validating repository layout"
@@ -312,16 +231,22 @@ try {
 
         Push-Location (Join-Path $RepoRoot 'build')
         try {
-            docker buildx bake -f ../docker-bake.hcl desktop-common `
+            docker buildx bake -f docker-bake.hcl desktop-common `
                 --set "desktop-common.tags=desktop-common:local" `
                 --set "desktop-common.output=type=docker" `
-                --set "*.context=../.."
+                --set "*.context=.."
             Assert-LastExit "docker bake"
         } finally { Pop-Location }
 
-        if (Test-Path $CommonDir) { Remove-Item -Recurse -Force $CommonDir }
-        docker create --name eo_common_tmp desktop-common:local true | Out-Null
-        docker cp eo_common_tmp:/ $CommonDir
+	if (Test-Path $CommonDir) { Remove-Item $CommonDir -Recurse -Force }
+	New-Item -ItemType Directory -Force -Path $CommonDir | Out-Null
+
+	docker create --name eo_common_tmp desktop-common:local true | Out-Null
+	$paths = '/index.html','/editors','/converter','/providers','/dictionaries','/fonts','/LICENSE','/LICENSE-CC.txt','/3DPARTYLICENSE','/NOTICE','/MODIFICATIONS.txt'
+	foreach ($p in $paths) {
+    		docker cp "eo_common_tmp:$p" $CommonDir
+    		Assert-LastExit "docker cp $p"
+	}
         docker rm eo_common_tmp | Out-Null
     }
 
@@ -412,63 +337,35 @@ Either download the 'common-files' CI artifact and pass -CommonDir, or rerun wit
 
     # ─────────── load MSVC env (vcvars) on top of our ordered PATH ───────────
     Write-Step "Loading MSVC environment (vcvars)"
-    Import-VcVars -Arch $Arch -SdkVersion $WinSdkVersion
+    . (Join-Path $RepoRoot 'core\scripts\msvc-env.ps1')
+    Import-VcVars -Arch $Arch -SdkVersion $WinSdkVersion -VcToolsVersion $VcToolsVersion
 
-    # ───────────────────────── 7. CMake Configure ───────────────────────────
-    # Generator is Ninja (NOT the VS/MSBuild generator) on purpose: MSBuild
-    # ignores CMAKE_<LANG>_COMPILER_LAUNCHER, Ninja honors it - that launcher
-    # is how the compiler cache attaches. cl.exe is already on PATH from the
-    # vcvars import above; the target arch follows vcvars (x64 via vcvars64).
-    Write-Step "7. CMake Configure"
-    $cmakeArgs = @(
-        '-G', 'Ninja',
-        '-DCMAKE_BUILD_TYPE=Release',
-        "-DCMAKE_TOOLCHAIN_FILE=$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake",
-        '-DVCPKG_MANIFEST_MODE=ON',
-        '-DVCPKG_MANIFEST_DIR=core',
-        '-DABOUT_PAGE_APP_NAME=Desktop Editors'
-    )
-    # sccache caches MSVC object files by content hash and (with
-    # SCCACHE_GHA_ENABLED=true) persists them in the GitHub Actions cache, so a
-    # re-run recompiles only what changed. /Z7 embedded debug info is REQUIRED -
-    # with separate PDBs (/Zi) sccache refuses to cache and you get zero hits.
-    # Verify with `sccache --show-stats` after the build.
-    if (Get-Command sccache -ErrorAction SilentlyContinue) {
-        Write-Host "sccache detected - enabling compiler cache."
-        $cmakeArgs += @(
-            '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
-            '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache',
-            '-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded'
-        )
-    } else {
-        Write-Warning "sccache not found on PATH - building WITHOUT a compiler cache."
-    }
-    $cmakeArgs += 'desktop-apps/win-linux/'
-
-    # vcpkg se confunde detectando el compilador si Cygwin está en el PATH
-    # (convierte "C:/..." en "C;/..." y truena con "Cannot find port").
-    # Quitamos Cygwin del PATH solo para este paso y lo regresamos enseguida,
-    # porque el build sí lo necesita más adelante.
-    $pathConCygwin = $env:PATH
-    $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -ne "$CygwinRoot\bin" }) -join ';'
-    cmake @cmakeArgs
-    $exitConfigure = $LASTEXITCODE
-    $env:PATH = $pathConCygwin
-    $global:LASTEXITCODE = $exitConfigure
-
-    Assert-LastExit "CMake configure"
-    
-    # ─────────────────────── 8. CMake Build + Install ───────────────────────
-    # Single-config Ninja: build type comes from CMAKE_BUILD_TYPE, so no
-    # --config here, and the MSBuild-only /p: flags are gone.
-    Write-Step "8. CMake Build"
+    # ───────────────────────────── 7. Build ─────────────────────────────────
+    # desktop-apps' build script holds the CMake configuration. It builds
+    # against a core package: the prebuilt one for the core checkout when the
+    # build cache has it, else core is built first (also when core has local
+    # changes). sccache is used when it is on PATH; verify with
+    # `sccache --show-stats` after the build.
+    Write-Step "7. Build"
     if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --zero-stats | Out-Null }
-    cmake --build . --parallel
-    Assert-LastExit "CMake build"
+    # vcpkg can misread Windows paths when Cygwin is on PATH during CMake
+    # configuration. The upstream build script configures and builds in one call,
+    # so keep Cygwin off PATH for that call and restore it for packaging below.
+    $pathWithCygwin = $env:PATH
+    try {
+        $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -ne "$CygwinRoot\bin" }) -join ';'
+        & (Join-Path $RepoRoot 'desktop-apps\scripts\build.ps1') `
+            -Arch $Arch -BuildDir $BuildDir -Core (Join-Path $RepoRoot 'core') -SdkVersion $WinSdkVersion -Ccache:$Ccache `
+            "-DABOUT_PAGE_APP_NAME=$env:ABOUT_PAGE_APP_NAME" `
+            "-DEO_UPDATE_FEED_URL=$UpdateFeedUrl" "-DEO_UPDATE_PUBLIC_KEY=$UpdatePublicKey" `
+            "-DEO_UPDATE_VERSION=$(if ($UpdateVersion) { $UpdateVersion } else { $ProductVersion })"
+    } finally {
+        $env:PATH = $pathWithCygwin
+    }
     if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
 
-    Write-Step "8b. CMake Install"
-    cmake --install .
+    Write-Step "8. CMake Install"
+    cmake --install (Join-Path $BuildDir 'desktop') --prefix $InstallDir
     Assert-LastExit "CMake install"
 
     # ─────────────── 9. overlay the common tree onto the install dir ────────
@@ -482,14 +379,9 @@ Either download the 'common-files' CI artifact and pass -CommonDir, or rerun wit
     if ($rc -ge 8) { throw "robocopy overlay failed (exit $rc)." }
     $global:LASTEXITCODE = 0
 
+    # converter\converter.manifest (the private "converter" SxS assembly) is
+    # installed by CMake with the processorArchitecture of the build.
     $converter = Join-Path $InstallDir 'converter'
-
-    # Deploy the SxS assembly manifest that makes converter\ a private "converter"
-    # assembly. graphics.dll/kernel.dll carry an embedded dependency on it, so
-    # without this the converter tools (and the app) fail to launch with
-    # 0xC0150002 (STATUS_SXS_CANT_GEN_ACTCTX).
-    Copy-Item (Join-Path $RepoRoot 'core\Common\msvc\converter.manifest') `
-              (Join-Path $converter 'converter.manifest') -Force
 
     # ─────────── 9b. generate fonts + slide-theme thumbnails ────────────────
     # allfontsgen builds the native AllFonts.js + font_selection.bin (in
@@ -499,7 +391,7 @@ Either download the 'common-files' CI artifact and pass -CommonDir, or rerun wit
     # skipped, which makes allthemesgen's doctrenderer fault on first run.
     # allthemesgen then renders the slide-theme thumbnails through doctrenderer.
     # The generators run as native exes from converter\ and launch correctly
-    # because step 9 deployed converter.manifest. Both tools are deleted
+    # because cmake --install deployed converter.manifest. Both tools are deleted
     # afterward so they don't ship in the package.
     Write-Step "9b. Generate fonts and theme thumbnails"
 
@@ -532,6 +424,52 @@ Either download the 'common-files' CI artifact and pass -CommonDir, or rerun wit
 
     Remove-Item -Force "$converter\allfontsgen.exe", "$converter\allthemesgen.exe"
 
+    if ($SigningBundle -or -not $SkipPackaging) {
+        Write-Step "9c. Stage VC++ redistributable"
+        Save-VcRedist $PackageDir $Arch
+    }
+
+    # ──────────────── 9d. bundle for the signing server ─────────────────────
+    # Code signing happens off-GitHub (sign-package.ps1), and a signed
+    # installer has to be built from already-signed binaries, so the signing
+    # server re-runs make.ps1/make_zip.ps1/make_inno.ps1 itself. Ship it the
+    # unpackaged install tree plus the packaging project, keeping repo-relative
+    # paths: common.iss reaches into ..\common\license and
+    # ..\..\win-linux\extras\projicons for the license and setup icon.
+    if ($SigningBundle) {
+        Write-Step "9d. Create signing bundle"
+        $manifestPath = Join-Path $RepoRoot 'signing-bundle.json'
+        [ordered]@{
+            ProductVersion = $ProductVersion
+            BuildNumber    = $BuildNumber
+            Version        = $VersionFull
+            Arch           = $Arch
+            Target         = $Target
+            CompanyName    = $CompanyName
+            ProductName    = $ProductName
+            GitCommit      = $(if ($env:GITHUB_SHA) { $env:GITHUB_SHA } else { (git -C $RepoRoot rev-parse HEAD) })
+        } | ConvertTo-Json | Set-Content -Encoding ASCII $manifestPath
+
+        # Only the Windows packaging inputs - no previous build\ / zip\ output
+        # and no installers except the staged vc_redist.
+        $pkgFiles = @(Get-ChildItem $PackageDir -File -Filter '*.ps1') +
+                    @(Get-ChildItem (Join-Path $PackageDir 'inno'), (Join-Path $PackageDir 'common') -File -Recurse |
+                        Where-Object { $_.Extension -ne '.exe' -or $_.Name -eq "vc_redist.$Arch.exe" })
+        $entries  = @('signing-bundle.json', 'desktopeditors',
+                      'desktop-apps/win-linux/extras/projicons/res/icons/desktopeditors.ico')
+        $entries += $pkgFiles | ForEach-Object {
+            $_.FullName.Substring($RepoRoot.Length).TrimStart('\', '/').Replace('\', '/')
+        }
+        $listPath = Join-Path $env:TEMP 'signing-bundle.lst'
+        [IO.File]::WriteAllText($listPath, ($entries -join "`n") + "`n")
+
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent ([IO.Path]::GetFullPath($SigningBundle))) | Out-Null
+        & (Get-WindowsTar) -cf $SigningBundle -C $RepoRoot -T $listPath
+        Assert-LastExit "tar signing bundle"
+        Remove-Item -Force $manifestPath, $listPath
+        Write-Host ("Signing bundle: {0} ({1:N0} MB)" -f $SigningBundle, ((Get-Item $SigningBundle).Length / 1MB))
+    }
+
     # ───────────────────────── 10/11. packaging ─────────────────────────────
     if ($SkipPackaging) {
         Write-Step "Packaging skipped (-SkipPackaging). Build output is at: $InstallDir"
@@ -554,8 +492,7 @@ Either download the 'common-files' CI artifact and pass -CommonDir, or rerun wit
             Assert-LastExit "make_zip.ps1"
 
             Write-Step "11b. Build Inno installer (make_inno.ps1)"
-            # INNOPATH must point at the Inno Setup program directory. The
-            # unofficial language files it relies on are staged during -InstallDeps.
+            # INNOPATH must point at the Inno Setup program directory.
             $env:INNOPATH = Get-InnoRoot $InnoRoot
             if (-not $env:INNOPATH) {
                 throw "Inno Setup (iscc.exe) not found. Install it (run with -InstallDeps) or pass -InnoRoot."
@@ -566,35 +503,11 @@ Either download the 'common-files' CI artifact and pass -CommonDir, or rerun wit
             # ship in no stock Inno install - stage them now (idempotent).
             Sync-InnoLanguages (Join-Path $env:INNOPATH 'Languages')
 
-            # make_inno.ps1 bundles the VC++ redistributable, fetching it at
-            # package time via WebClient from aka.ms (which failed on the
-            # runner). It SKIPS that download when inno\vc_redist.<arch>.exe
-            # already exists with a valid ProductVersion, so pre-stage it here
-            # with a modern, redirect-following, retrying fetch and let
-            # make_inno reuse it.
-            $vcRedist = Join-Path $PackageDir "inno\vc_redist.$Arch.exe"
-            $vcValid  = (Test-Path $vcRedist) -and (Get-Item $vcRedist).VersionInfo.ProductVersion
-            if (-not $vcValid) {
-                $vcUrl = "https://aka.ms/vs/17/release/vc_redist.$Arch.exe"
-                New-Item -ItemType Directory -Force -Path (Split-Path $vcRedist) | Out-Null
-                $got = $false
-                for ($i = 1; $i -le 5 -and -not $got; $i++) {
-                    try {
-                        Write-Host "Pre-fetching VCRedist (attempt $i): $vcUrl"
-                        Invoke-WebRequest -Uri $vcUrl -OutFile $vcRedist
-                        if ((Get-Item $vcRedist).VersionInfo.ProductVersion) { $got = $true }
-                        else { Write-Warning "Downloaded file has no ProductVersion; retrying." }
-                    } catch {
-                        Write-Warning "VCRedist fetch failed (attempt $i): $($_.Exception.Message)"
-                    }
-                    if (-not $got) { Start-Sleep -Seconds 5 }
-                }
-                if (-not $got) { throw "Could not obtain a valid vc_redist.$Arch.exe after 5 attempts." }
-            }
-            Write-Host "VCRedist staged: $((Get-Item $vcRedist).VersionInfo.ProductVersion)"
-
+            # vc_redist.<arch>.exe was pre-staged in step 9c.
             .\make_inno.ps1 -Version $VersionFull -Arch $Arch -Target $Target
             Assert-LastExit "make_inno.ps1"
+
+            Rename-WindowsPackages $PackageDir $CompanyName "$ProductVersion-$BuildNumber" $Arch | Out-Null
 
             if ($BuildMsi) {
                 Write-Step "11c. Build MSI (make_advinst.ps1)"
