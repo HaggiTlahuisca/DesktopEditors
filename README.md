@@ -1,4 +1,3 @@
-[![License](https://img.shields.io/badge/License-GNU%20AGPL%20V3-green.svg?style=flat)](https://www.gnu.org/licenses/agpl-3.0.en.html)
 ![Platforms Windows | macOS | Linux](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat)
 
 ## Welcome to the Desktop Editors repo!
@@ -47,9 +46,17 @@ Desktop Editors contain the following components:
 * [web-apps](https://github.com/Euro-Office/web-apps) - the frontend for [Document Server][1] which is a part of Desktop Editors that allows the user to create, edit, save and export text, spreadsheet and presentation documents using the common interface of a document editor.
 * [dictionaries](https://github.com/Euro-Office/dictionaries) - the dictionaries of various languages used for spellchecking in Desktop Editors.
 
+## Install 💾
+
+Signed builds are available as **Nextcloud Office**, which also offers APT and DNF package repositories. Unsigned community builds are published on the [releases](https://github.com/Euro-Office/DesktopEditors/releases/latest) page of this repository.
+
+[Download Nextcloud Office Desktop Editors](https://github.com/nextcloud-releases/Office-DesktopEditors/releases/latest)
+
+See the [installation guide](https://euro-office.github.io/documentation/installation/) in the [official documentation](https://euro-office.github.io/documentation/) for details.
+
 ## Build it yourself 🛠️
 
-You can build Desktop Editors from source on **Windows** and **Linux**. This is a
+You can build Desktop Editors from source on **Windows**, **Linux**, and **macOS**. This is a
 super-repository, so the first step is always to check out the submodules:
 
 ```sh
@@ -64,6 +71,7 @@ Then head to the build docs:
   shared CMake definition, the common editors payload, vcpkg, and caching).
 * **[build/windows/](./build/windows/README.md)** — the Windows build (`build.ps1`, MSVC + CMake).
 * **[build/linux/](./build/linux/README.md)** — the Linux build (Docker / `docker buildx bake`).
+* **[build/macos/](./build/macos/README.md)** — the macOS build (native CMake + Xcode).
 
 ## Get involved 🤝
 
@@ -83,6 +91,8 @@ Please keep contributions compatible with the project's AGPL v3 license.
 
 ## License 📄
 
-Desktop Editors is licensed under the GNU Affero Public License, version 3.0, ensuring its transparency and commitment to the open-source community.
+Euro-Office Desktop Editors is based on the original ONLYOFFICE software developed by Ascensio System SIA ([ONLYOFFICE/DesktopEditors](https://github.com/ONLYOFFICE/DesktopEditors)). Euro-Office is not affiliated with, endorsed by, or sponsored by Ascensio System SIA. ONLYOFFICE is a trademark of Ascensio System SIA.
+
+Desktop Editors is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only) with the additional terms under its Section 7 in [LICENSE](LICENSE): retention of notices and attribution, modification notices, legal notices in user interfaces, no trademark licence, and CC BY-SA 4.0 for non-code content. The changes made by the Euro-Office contributors are listed in `MODIFICATIONS.txt` here and in each component submodule.
 
   [1]: https://github.com/Euro-Office/DocumentServer
